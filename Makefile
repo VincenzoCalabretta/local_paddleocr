@@ -1,4 +1,4 @@
-.PHONY: env run test clean check-gpu ocr run-prod setup-systemd clean-all create-base-env
+.PHONY: env run test client clean check-gpu ocr run-prod run-dev setup-systemd clean-all create-base-env
 
 # Actual file target - Robust extraction logic
 base_env/bin/python:
@@ -21,7 +21,7 @@ base_env/bin/python:
 	@if [ -f requirements.txt ]; then \
 		echo "Installing additional requirements..."; \
 		./base_env/bin/python -m pip install -r requirements.txt; \
-    	fi
+	fi
 	@touch base_env/bin/python
 	@echo "✓ Environment setup complete"
 
@@ -39,12 +39,46 @@ ocr: base_env/bin/python
 	fi
 	./base_env/bin/python simple_ocr.py "$(FILE)" $(OUTDIR)
 
-test: base_env/bin/python
+# Renamed from 'test' to avoid conflict with the pytest target below
+client: base_env/bin/python
 	@if [ -z "$(FILE)" ]; then \
-		echo "Usage: make test FILE=path/to/file.pdf [MODE=markdown|full|download]"; \
+		echo "Usage: make client FILE=path/to/file.pdf [MODE=markdown|full|download]"; \
 		exit 1; \
 	fi
 	./base_env/bin/python client.py "$(FILE)" $(MODE)
+
+# ── Test suite ────────────────────────────────────────────────────────────────
+# Install pytest + test dependencies if not already present, then run the suite.
+#
+#   make test                    # run all tests
+#   make test ARGS="-k cancel"   # run only cancel tests
+#   make test ARGS="-x --tb=short"  # stop on first failure, short tracebacks
+#   make test ARGS="-v -k 'not slow'"  # verbose, skip slow tests
+#
+TEST_DEPS := pytest pytest-asyncio httpx Pillow
+
+test: base_env/bin/python
+	@echo "Checking test dependencies..."
+	@./base_env/bin/python -m pip install --quiet $(TEST_DEPS)
+	@echo "Running test suite..."
+	./base_env/bin/python -m pytest test_ocr_service.py -v $(ARGS)
+
+test-fast: base_env/bin/python
+	@echo "Running fast tests (skipping slow)..."
+	@./base_env/bin/python -m pip install --quiet $(TEST_DEPS)
+	./base_env/bin/python -m pytest test_ocr_service.py -v -k "not slow" $(ARGS)
+
+test-cov: base_env/bin/python
+	@echo "Checking coverage dependencies..."
+	@./base_env/bin/python -m pip install --quiet $(TEST_DEPS) pytest-cov
+	./base_env/bin/python -m pytest test_ocr_service.py -v \
+		--cov=main \
+		--cov-report=term-missing \
+		--cov-report=html:htmlcov \
+		$(ARGS)
+	@echo "✓ HTML coverage report written to htmlcov/index.html"
+
+# ─────────────────────────────────────────────────────────────────────────────
 
 run: base_env/bin/python
 	./base_env/bin/python main.py
@@ -60,9 +94,10 @@ setup-systemd: base_env/bin/python
 	@./setup_systemd.sh
 
 clean:
-	rm -rf base_env/ __pycache__ .uv_cache temp_uploads/ .temp_extract
+	rm -rf base_env/ __pycache__ .uv_cache temp_uploads/ .temp_extract htmlcov/ .coverage
 	find . -type d -name "__pycache__" -exec rm -rf {} +
 	find . -type f -name "*.pyc" -delete
+	find . -type f -name ".coverage" -delete
 
 clean-all: clean
 	rm -f base_env.tar.gz
