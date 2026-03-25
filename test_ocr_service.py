@@ -38,7 +38,6 @@ def _make_png_bytes(width: int = 100, height: int = 50, color: str = "white") ->
 
 def _make_pdf_bytes() -> bytes:
     """Return the bytes of a minimal valid 1-page PDF."""
-    # Smallest possible syntactically-valid PDF that most parsers accept
     return (
         b"%PDF-1.4\n"
         b"1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
@@ -82,15 +81,10 @@ def _poll_until_done(client: TestClient, task_id: str, timeout: float = 5.0, int
 
 @pytest.fixture(scope="module")
 def mock_pipeline():
-    """
-    Module-scoped fixture that patches PaddleOCRVL for the entire test session.
-    The patch must happen *before* the app module is imported so the
-    module-level `pipeline = PaddleOCRVL()` call is intercepted.
-    """
+    """Module-scoped fixture that patches PaddleOCRVL for the entire test session."""
     with patch("paddleocr.PaddleOCRVL") as MockClass:
         instance = MagicMock()
         MockClass.return_value = instance
-        # Default predict() behaviour — tests can override per-case
         instance.predict.return_value = _make_mock_pipeline_output()
         instance.concatenate_markdown_pages.return_value = "Hello World"
         yield instance
@@ -98,19 +92,44 @@ def mock_pipeline():
 
 @pytest.fixture(scope="module")
 def client(mock_pipeline):
-    """TestClient built after the pipeline mock is in place."""
-    # Import here so the patch is already active
     import importlib, sys
-    # Make sure we get a fresh import if re-running
     for mod in list(sys.modules.keys()):
         if "main" in mod or "app" in mod:
             sys.modules.pop(mod, None)
 
-    # Inline the app definition so we don't depend on a specific file name.
-    # Adjust the import path to match your project layout, e.g.:
-    #   from ocr_service.main import app
-    from main import app  # noqa: E402  ← change to your module name
+    from main import app  # noqa: E402
     return TestClient(app, raise_server_exceptions=False)
+
+
+@pytest.fixture(autouse=True)
+def async_worker_to_thread():
+    """
+    Bypass Starlette's synchronous TestClient background task execution.
+    We mock `run_ocr_task_async` to spawn a real daemon thread so that
+    the HTTP response returns immediately and the task runs concurrently,
+    avoiding deadlocks when tests block the worker utilizing barriers.
+    """
+    import main
+    def spawn_thread(*args, **kwargs):
+        t = threading.Thread(target=main.run_ocr_task, args=args, kwargs=kwargs)
+        t.daemon = True
+        t.start()
+
+    with patch("main.run_ocr_task_async", new=spawn_thread):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def reset_pipeline_mock(mock_pipeline):
+    """Ensure every test starts with a clean mock_pipeline to prevent cascading errors."""
+    yield
+    mock_pipeline.predict.reset_mock()
+    mock_pipeline.predict.side_effect = None
+    mock_pipeline.predict.return_value = _make_mock_pipeline_output()
+    
+    mock_pipeline.concatenate_markdown_pages.reset_mock()
+    mock_pipeline.concatenate_markdown_pages.side_effect = None
+    mock_pipeline.concatenate_markdown_pages.return_value = "Hello World"
 
 
 @pytest.fixture()
@@ -147,7 +166,7 @@ class TestHealth:
 class TestSubmitValidation:
     def test_reject_missing_file(self, client):
         resp = client.post("/ocr/submit")
-        assert resp.status_code == 422  # FastAPI validation error
+        assert resp.status_code == 422 
 
     def test_reject_unsupported_mime(self, client):
         resp = client.post(
@@ -166,7 +185,7 @@ class TestSubmitValidation:
 
     @pytest.mark.parametrize("mime", ["image/jpeg", "image/jpg"])
     def test_accept_jpeg(self, client, mock_pipeline, mime):
-        jpeg_bytes = _make_png_bytes()  # PIL can save as JPEG too, PNG is fine for unit tests
+        jpeg_bytes = _make_png_bytes() 
         resp = client.post("/ocr/submit", files={"file": ("img.jpg", jpeg_bytes, mime)})
         assert resp.status_code == 202
 
@@ -183,8 +202,6 @@ class TestSubmitResponse:
     def test_response_contains_task_id(self, client, png_file):
         data = client.post("/ocr/submit", files={"file": png_file}).json()
         assert "task_id" in data
-        assert isinstance(data["task_id"], str)
-        # Should be a valid UUID
         uuid.UUID(data["task_id"])
 
     def test_response_contains_status_url(self, client, png_file):
@@ -202,7 +219,7 @@ class TestSubmitResponse:
             client.post("/ocr/submit", files={"file": png_file}).json()["task_id"]
             for _ in range(5)
         }
-        assert len(ids) == 5, "Expected 5 distinct task IDs"
+        assert len(ids) == 5
 
     def test_pdf_accepted(self, client, pdf_file):
         resp = client.post("/ocr/submit", files={"file": pdf_file})
@@ -219,45 +236,32 @@ class TestStatus:
         assert resp.status_code == 404
 
     def test_pending_status_immediately_after_submit(self, client, mock_pipeline):
-        """
-        Block the pipeline so the job stays PENDING/PROCESSING long enough
-        to assert on the initial status.
-        """
         barrier = threading.Barrier(2, timeout=5)
 
-        original_predict = mock_pipeline.predict.side_effect
-
         def slow_predict(*args, **kwargs):
-            barrier.wait()   # let the test thread check status first
-            barrier.wait()   # wait for test to finish checking
+            barrier.wait()   
+            barrier.wait()   
             return _make_mock_pipeline_output()
 
         mock_pipeline.predict.side_effect = slow_predict
-        mock_pipeline.concatenate_markdown_pages.return_value = "text"
 
+        resp = client.post("/ocr/submit", files={"file": ("t.png", _make_png_bytes(), "image/png")})
+        task_id = resp.json()["task_id"]
+
+        barrier.wait()  
         try:
-            resp = client.post("/ocr/submit", files={"file": ("t.png", _make_png_bytes(), "image/png")})
-            task_id = resp.json()["task_id"]
-
-            barrier.wait()  # pipeline is now blocked
             status_resp = client.get(f"/ocr/status/{task_id}")
             assert status_resp.status_code == 200
             assert status_resp.json()["status"] in ("PENDING", "PROCESSING")
         finally:
-            barrier.wait()  # unblock the pipeline thread
-            mock_pipeline.predict.side_effect = original_predict
+            barrier.wait()  
 
-    def test_success_status_after_completion(self, client, mock_pipeline, png_file):
-        mock_pipeline.predict.side_effect = None
-        mock_pipeline.predict.return_value = _make_mock_pipeline_output("done")
-        mock_pipeline.concatenate_markdown_pages.return_value = "done"
-
+    def test_success_status_after_completion(self, client, png_file):
         task_id = client.post("/ocr/submit", files={"file": png_file}).json()["task_id"]
         result = _poll_until_done(client, task_id)
         assert result["status"] == "SUCCESS"
 
     def test_status_has_no_error_on_success(self, client, mock_pipeline, png_file):
-        mock_pipeline.predict.return_value = _make_mock_pipeline_output()
         mock_pipeline.concatenate_markdown_pages.return_value = "ok"
 
         task_id = client.post("/ocr/submit", files={"file": png_file}).json()["task_id"]
@@ -272,9 +276,6 @@ class TestStatus:
 
         assert result["status"] == "FAILURE"
         assert result["error"] is not None
-
-        # Reset for subsequent tests
-        mock_pipeline.predict.side_effect = None
 
 
 # ---------------------------------------------------------------------------
@@ -294,19 +295,18 @@ class TestResult:
             return _make_mock_pipeline_output()
 
         mock_pipeline.predict.side_effect = blocked
-        mock_pipeline.concatenate_markdown_pages.return_value = "x"
 
+        task_id = client.post(
+            "/ocr/submit",
+            files={"file": ("t.png", _make_png_bytes(), "image/png")},
+        ).json()["task_id"]
+        
+        barrier.wait()
         try:
-            task_id = client.post(
-                "/ocr/submit",
-                files={"file": ("t.png", _make_png_bytes(), "image/png")},
-            ).json()["task_id"]
-            barrier.wait()
             resp = client.get(f"/ocr/result/{task_id}")
             assert resp.status_code == 400
         finally:
             barrier.wait()
-            mock_pipeline.predict.side_effect = None
 
     def test_result_shape_on_success(self, client, mock_pipeline, png_file):
         expected_text = "Extracted markdown text"
@@ -334,7 +334,6 @@ class TestResult:
         assert client.get(f"/ocr/result/{task_id}").json()["pages"] == n
 
     def test_extracted_images_base64_valid(self, client, mock_pipeline, png_file):
-        """When the pipeline returns images, they must be valid base64-encoded PNGs."""
         img = Image.new("RGB", (10, 10), "red")
 
         mock_res = MagicMock()
@@ -343,7 +342,6 @@ class TestResult:
             "markdown_images": {"page_0_img_0.png": img},
         }
         mock_pipeline.predict.return_value = [mock_res]
-        mock_pipeline.concatenate_markdown_pages.return_value = "text"
 
         task_id = client.post("/ocr/submit", files={"file": png_file}).json()["task_id"]
         _poll_until_done(client, task_id)
@@ -352,7 +350,6 @@ class TestResult:
         assert len(images) == 1
         img_entry = images[0]
         assert img_entry["format"] == "png"
-        # Must be valid base64
         raw = base64.b64decode(img_entry["data"])
         recovered = Image.open(io.BytesIO(raw))
         assert recovered.size == (10, 10)
@@ -367,37 +364,28 @@ class TestCancel:
         assert client.post("/ocr/cancel/no-such-id").status_code == 404
 
     def test_cancel_pending_job(self, client, mock_pipeline):
-        """
-        A job that hasn't started yet should transition to CANCELLED.
-        We block the pipeline so the job stays PENDING long enough to cancel.
-        """
         barrier = threading.Barrier(2, timeout=5)
 
         def held(*a, **kw):
             barrier.wait()
-            time.sleep(10)   # will be interrupted by cancel
+            barrier.wait()
             return _make_mock_pipeline_output()
 
         mock_pipeline.predict.side_effect = held
-        mock_pipeline.concatenate_markdown_pages.return_value = ""
 
+        task_id = client.post(
+            "/ocr/submit",
+            files={"file": ("t.png", _make_png_bytes(), "image/png")},
+        ).json()["task_id"]
+
+        barrier.wait()
         try:
-            task_id = client.post(
-                "/ocr/submit",
-                files={"file": ("t.png", _make_png_bytes(), "image/png")},
-            ).json()["task_id"]
-
-            # wait until job is running (holding the barrier), then cancel
-            barrier.wait()
             cancel_resp = client.post(f"/ocr/cancel/{task_id}")
             assert cancel_resp.status_code == 200
         finally:
-            mock_pipeline.predict.side_effect = None
+            barrier.wait()
 
     def test_cancel_returns_message(self, client, mock_pipeline, png_file):
-        mock_pipeline.predict.return_value = _make_mock_pipeline_output()
-        mock_pipeline.concatenate_markdown_pages.return_value = ""
-
         task_id = client.post("/ocr/submit", files={"file": png_file}).json()["task_id"]
         data = client.post(f"/ocr/cancel/{task_id}").json()
         assert "task_id" in data
@@ -405,8 +393,6 @@ class TestCancel:
         assert "message" in data
 
     def test_cancel_terminal_job_is_idempotent(self, client, mock_pipeline, png_file):
-        """Cancelling an already-succeeded job should not 404 or 500."""
-        mock_pipeline.predict.return_value = _make_mock_pipeline_output()
         mock_pipeline.concatenate_markdown_pages.return_value = "done"
 
         task_id = client.post("/ocr/submit", files={"file": png_file}).json()["task_id"]
@@ -421,24 +407,23 @@ class TestCancel:
 
         def held(*a, **kw):
             barrier.wait()
-            time.sleep(10)
+            barrier.wait()
             return _make_mock_pipeline_output()
 
         mock_pipeline.predict.side_effect = held
-        mock_pipeline.concatenate_markdown_pages.return_value = ""
 
+        task_id = client.post(
+            "/ocr/submit",
+            files={"file": ("t.png", _make_png_bytes(), "image/png")},
+        ).json()["task_id"]
+
+        barrier.wait()
         try:
-            task_id = client.post(
-                "/ocr/submit",
-                files={"file": ("t.png", _make_png_bytes(), "image/png")},
-            ).json()["task_id"]
-
-            barrier.wait()
-            client.post(f"/ocr/cancel/{task_id}")      # first cancel
-            resp2 = client.post(f"/ocr/cancel/{task_id}")  # second cancel
+            client.post(f"/ocr/cancel/{task_id}")      
+            resp2 = client.post(f"/ocr/cancel/{task_id}")  
             assert resp2.status_code == 200
         finally:
-            mock_pipeline.predict.side_effect = None
+            barrier.wait()
 
 
 # ---------------------------------------------------------------------------
@@ -450,16 +435,12 @@ class TestDelete:
         assert client.delete("/ocr/job/no-such-id").status_code == 404
 
     def test_delete_successful_job(self, client, mock_pipeline, png_file):
-        mock_pipeline.predict.return_value = _make_mock_pipeline_output()
-        mock_pipeline.concatenate_markdown_pages.return_value = "x"
-
         task_id = client.post("/ocr/submit", files={"file": png_file}).json()["task_id"]
         _poll_until_done(client, task_id)
 
         del_resp = client.delete(f"/ocr/job/{task_id}")
         assert del_resp.status_code == 200
 
-        # Job should be gone
         assert client.get(f"/ocr/status/{task_id}").status_code == 404
 
     def test_delete_running_job_returns_409(self, client, mock_pipeline):
@@ -471,20 +452,18 @@ class TestDelete:
             return _make_mock_pipeline_output()
 
         mock_pipeline.predict.side_effect = held
-        mock_pipeline.concatenate_markdown_pages.return_value = ""
 
+        task_id = client.post(
+            "/ocr/submit",
+            files={"file": ("t.png", _make_png_bytes(), "image/png")},
+        ).json()["task_id"]
+
+        barrier.wait()
         try:
-            task_id = client.post(
-                "/ocr/submit",
-                files={"file": ("t.png", _make_png_bytes(), "image/png")},
-            ).json()["task_id"]
-
-            barrier.wait()
             resp = client.delete(f"/ocr/job/{task_id}")
             assert resp.status_code == 409
         finally:
             barrier.wait()
-            mock_pipeline.predict.side_effect = None
 
 
 # ---------------------------------------------------------------------------
@@ -493,19 +472,12 @@ class TestDelete:
 
 class TestConcurrency:
     def test_pipeline_called_once_per_job(self, client, mock_pipeline, png_file):
-        mock_pipeline.predict.return_value = _make_mock_pipeline_output()
-        mock_pipeline.concatenate_markdown_pages.return_value = "ok"
-        mock_pipeline.predict.reset_mock()
-
         task_id = client.post("/ocr/submit", files={"file": png_file}).json()["task_id"]
         _poll_until_done(client, task_id)
 
         assert mock_pipeline.predict.call_count == 1
 
     def test_sequential_jobs_both_succeed(self, client, mock_pipeline, png_file):
-        mock_pipeline.predict.return_value = _make_mock_pipeline_output()
-        mock_pipeline.concatenate_markdown_pages.return_value = "ok"
-
         ids = []
         for _ in range(2):
             ids.append(client.post("/ocr/submit", files={"file": png_file}).json()["task_id"])
@@ -525,11 +497,9 @@ class TestEdgeCases:
             "/ocr/submit",
             files={"file": ("empty.png", b"", "image/png")},
         )
-        # Should either accept (202) and fail gracefully (FAILURE status), or reject (4xx).
         assert resp.status_code in (202, 400, 422)
 
     def test_pipeline_returning_no_images(self, client, mock_pipeline, png_file):
-        """Result images list should be empty, not crash."""
         mock_res = MagicMock()
         mock_res.markdown = {"markdown": "no images here", "markdown_images": {}}
         mock_pipeline.predict.return_value = [mock_res]
@@ -542,7 +512,6 @@ class TestEdgeCases:
         assert result["images"] == []
 
     def test_result_is_retrievable_multiple_times(self, client, mock_pipeline, png_file):
-        """Result should remain available after first retrieval."""
         mock_pipeline.predict.return_value = _make_mock_pipeline_output("repeat")
         mock_pipeline.concatenate_markdown_pages.return_value = "repeat"
 
@@ -560,10 +529,8 @@ class TestEdgeCases:
         _poll_until_done(client, task_id)
 
         assert client.get(f"/ocr/result/{task_id}").status_code == 400
-        mock_pipeline.predict.side_effect = None
 
     def test_markdown_images_with_none_value_skipped(self, client, mock_pipeline, png_file):
-        """markdown_images dict entries with None values must not crash the extractor."""
         mock_res = MagicMock()
         mock_res.markdown = {
             "markdown": "text",
@@ -574,5 +541,4 @@ class TestEdgeCases:
 
         task_id = client.post("/ocr/submit", files={"file": png_file}).json()["task_id"]
         result = _poll_until_done(client, task_id)
-        # Should not crash — either FAILURE or SUCCESS with 0 images
         assert result["status"] in ("SUCCESS", "FAILURE")
